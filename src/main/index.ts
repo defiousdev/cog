@@ -27,6 +27,8 @@ import { RacClient } from './rac/rac-client'
 import { UpdateChecker } from './updater/update-checker'
 import { SchedulesStore } from './scheduler/schedules-store'
 import { AutonomyStore } from './db/autonomy-store'
+import { AgentControlStore } from './db/agent-control-store'
+import { layoutFilePath, readLayout, writeLayout } from './workspace/layout-store'
 import { PromptScheduler } from './scheduler/prompt-scheduler'
 import { canAgentCancelSchedule } from './scheduler/scheduler-helpers'
 import type { Server as HttpServer } from 'http'
@@ -53,7 +55,7 @@ import * as themesStore from './themes/themes-store'
 import * as workspaceThemeStore from './themes/workspace-theme-store'
 import { getWorkspaceThemeById, WORKSPACE_THEMES } from '../shared/workspace-themes'
 import { migrateLegacyUserData } from './migration/userdata-migration'
-import type { AgentConfig, AgentState, AgentTheme, SleepSettings, RemoteSetupProgress, CommunityAgent, CommunityCategory, RespawnResult, NotificationThreshold, ProposedAgent, TeamProposal, TelegramStatus, KilledAgentSummary } from '../shared/types'
+import type { AgentConfig, AgentControlAction, AgentState, AgentTheme, SleepSettings, RemoteSetupProgress, CommunityAgent, CommunityCategory, RespawnResult, NotificationThreshold, ProposedAgent, TeamProposal, TelegramStatus, KilledAgentSummary } from '../shared/types'
 import { IPC, DEFAULT_SLEEP_SETTINGS } from '../shared/types'
 import { validateRespawnRequest } from './respawn-validation'
 import { sessionStrategyFor, sessionExists, sessionDirHasSessions, discoverSessionId, type SessionLaunch } from './agent-session'
@@ -85,6 +87,7 @@ let currentDb: import('better-sqlite3').Database | null = null
 let currentMessageStore: MessageStore | null = null
 let currentSchedulesStore: SchedulesStore | null = null
 let autonomyStore: AutonomyStore | null = null
+let agentControlStore: AgentControlStore | null = null
 let boardStore: BoardStore | null = null
 let boardAppearanceStore: BoardAppearanceStore | null = null
 let currentInboxStore: InboxStore | null = null
@@ -110,6 +113,7 @@ interface WorkspaceCtx {
     proposals: ProposalsStore
     schedules: SchedulesStore
     autonomy: AutonomyStore
+    agentControl: AgentControlStore
     board: BoardStore
     boardAppearance: BoardAppearanceStore
     roster: AgentRosterStore
@@ -160,6 +164,7 @@ function setActiveContext(ctx: WorkspaceCtx): void {
   currentProposalsStore = ctx.stores.proposals
   currentSchedulesStore = ctx.stores.schedules
   autonomyStore = ctx.stores.autonomy
+  agentControlStore = ctx.stores.agentControl
   boardStore = ctx.stores.board
   boardAppearanceStore = ctx.stores.boardAppearance
   promptScheduler = ctx.promptScheduler
@@ -1925,6 +1930,72 @@ function spawnProposalAgents(proposal: TeamProposal): { spawned: number; total: 
   return { spawned, total: ordered.length, names }
 }
 
+// Undo a kill: the parked config goes through the same spawn as a boot
+// respawn, so the CLI resumes the session it had. Comes back awake, in the
+// workspace it was restored from. Shared by the killed-list UI and manage_agents.
+function restoreKilledAgent(ctx: WorkspaceCtx, agentId: string): { ok: true } | { ok: false; error: string } {
+  const cfg = ctx.stores.graveyard.take(agentId)
+  if (!cfg) return { ok: false, error: 'Agent is not in the killed list' }
+  if (agents.has(cfg.id) || ctx.hub.registry.get(cfg.name)) {
+    ctx.stores.graveyard.save(cfg)
+    return { ok: false, error: `An agent named "${cfg.name}" is already in this workspace` }
+  }
+  cfg.tabId = ctx.workspaceId
+  cfg.sleeping = false
+  delete cfg.sleptAt
+  manualKills.delete(cfg.id)
+  try {
+    if (cfg.sessionStarted) {
+      handleSpawnAgent(cfg, {
+        reconnect: true,
+        onWorktree: (r) => reconnectWorktreeNote(r).replace('<slug>', agentSlug(cfg.name))
+      })
+    } else {
+      handleSpawnAgent(cfg)
+    }
+    console.log(`Agent "${cfg.name}" restored from the killed list`)
+    return { ok: true }
+  } catch (err: any) {
+    ctx.stores.graveyard.save(cfg)
+    return { ok: false, error: err?.message ?? String(err) }
+  }
+}
+
+// Execute one manage_agents action. Restart = sleep + wake, which resumes the
+// CLI's session (so it only works for agents with a resumable session).
+function runAgentControl(action: AgentControlAction, agentId: string, workspaceId?: string): { ok: boolean; error?: string } {
+  switch (action) {
+    case 'restore': {
+      const ctx = (workspaceId ? contextRegistry.get(workspaceId) : undefined) ?? contextRegistry.getActive()
+      if (!ctx) return { ok: false, error: 'Workspace not open' }
+      const r = restoreKilledAgent(ctx, agentId)
+      if (r.ok && contextRegistry.isActive(ctx.workspaceId)) mainWindow?.webContents.send(IPC.AGENT_STATE_UPDATE, getVisibleAgents())
+      return r
+    }
+    case 'close': {
+      const managed = agents.get(agentId)
+      if (managed) { teardownAgent(managed); return { ok: true } }
+      const sleeper = findSleepingConfig(agentId)
+      if (!sleeper) return { ok: false, error: 'Agent not found' }
+      teardownSleepingAgent(sleeper)
+      return { ok: true }
+    }
+    case 'sleep':
+      return sleepAgent(agentId, 'user')
+    case 'wake':
+      return wakeAgent(agentId, 'user')
+    case 'restart': {
+      if (agents.has(agentId)) {
+        const slept = sleepAgent(agentId, 'user')
+        if (!slept.ok) return slept
+      }
+      return wakeAgent(agentId, 'user')
+    }
+    default:
+      return { ok: false, error: `Unknown action ${String(action)}` }
+  }
+}
+
 // Approve a pending proposal as-stored (no per-agent edits — the desktop modal
 // owns that path). Spawns the team or creates the schedule, then resolves it.
 // Shared by the 3DS remote bridge and the Telegram bot.
@@ -1954,6 +2025,33 @@ async function approveProposalById(proposalId: string): Promise<{ success: boole
     hub.proposalsChannel.resolve(proposalId, 'approved')
     return { success: true }
   }
+  if (proposal.kind === 'control-grant') {
+    const store = (proposal.tabId ? contextRegistry.get(proposal.tabId)?.stores.agentControl : undefined) ?? agentControlStore
+    if (!store) return { success: false, error: 'Workspace not open' }
+    store.set(true)
+    hub.proposalsChannel.resolve(proposalId, 'approved')
+    try {
+      hub.messages.send('user', proposal.proposedBy,
+        'The author granted you agent control in this workspace. manage_agents is now available — you still ask before each action.')
+    } catch { /* orchestrator may not be reachable */ }
+    return { success: true }
+  }
+  if (proposal.kind === 'agent-control') {
+    const control = proposal.control
+    if (!control) return { success: false, error: 'Agent-control request missing payload' }
+    const results = control.targets.map(t => ({ name: t.name, ...runAgentControl(control.action, t.id, proposal.tabId) }))
+    hub.proposalsChannel.resolve(proposalId, 'approved')
+    const ok = results.filter(r => r.ok).map(r => r.name)
+    const failed = results.filter(r => !r.ok).map(r => `${r.name} (${r.error ?? 'failed'})`)
+    try {
+      hub.messages.send('user', proposal.proposedBy,
+        `Author approved your request "${proposal.summary}". Done: ${ok.join(', ') || 'none'}.` +
+        (failed.length ? ` Failed: ${failed.join(', ')}.` : '') + ' Do not call manage_agents again for it.')
+    } catch { /* orchestrator may not be reachable */ }
+    return failed.length && !ok.length
+      ? { success: false, error: failed.join('; ') }
+      : { success: true }
+  }
   const { spawned, total, names } = spawnProposalAgents(proposal)
   hub.proposalsChannel.resolve(proposalId, 'approved')
   try {
@@ -1963,6 +2061,12 @@ async function approveProposalById(proposalId: string): Promise<{ success: boole
     hub.messages.send('user', proposal.proposedBy, summary)
   } catch { /* orchestrator may not be reachable */ }
   return { success: true, spawned }
+}
+
+function proposalNoun(p: TeamProposal): string {
+  if (p.kind === 'control-grant') return 'request for agent control — it stays off'
+  if (p.kind === 'agent-control') return `request "${p.summary}" — do NOT do it`
+  return p.kind === 'schedule' ? 'schedule proposal' : 'team proposal'
 }
 
 function rejectProposalById(proposalId: string, feedback?: string): { success: boolean; error?: string } {
@@ -1982,8 +2086,8 @@ function rejectProposalById(proposalId: string, feedback?: string): { success: b
   if (!resolved) return { success: false, error: 'Proposal not found' }
   try {
     const note = feedback
-      ? `User rejected your team proposal. Feedback: ${feedback}`
-      : 'User rejected your team proposal.'
+      ? `User rejected your ${proposalNoun(resolved)}. Feedback: ${feedback}`
+      : `User rejected your ${proposalNoun(resolved)}.`
     hub.messages.send('user', resolved.proposedBy, note)
   } catch { /* orchestrator may not be reachable */ }
   return { success: true }
@@ -2337,6 +2441,25 @@ function flushPendingNudges(agentName: string): void {
   }
 }
 
+// Ping the author when an agent asks them something (ask_user question, team
+// proposal, manage_agents request): native notification + taskbar flash, even
+// when the asking workspace is in the background. Muted only by the global
+// "notifications" setting.
+function pingAuthor(title: string, body: string, workspaceId: string): void {
+  if (loadSettings().notifications === false) return
+  const ws = workspaceManager?.get(workspaceId)
+  try {
+    const n = new Notification({
+      title: ws && !contextRegistry.isActive(workspaceId) ? `${title} · ${ws.name}` : title,
+      body: body.length > 200 ? body.slice(0, 200) + '…' : body,
+      urgency: 'critical'
+    })
+    n.on('click', () => { mainWindow?.show(); mainWindow?.focus() })
+    n.show()
+  } catch { /* notifications may be disabled at OS level */ }
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) mainWindow.flashFrame(true)
+}
+
 // When a message is queued for an agent, nudge them to call get_messages().
 function setupMessageNudge(hub: HubServer, workspaceId: string): void {
   hub.messages.onMessageQueued = (msg) => {
@@ -2492,8 +2615,13 @@ function setupStaleTaskWatchdog(): void {
     }
     if (alertableTasks.length === 0) return
 
-    // Nudge orchestrators about stale tasks — only about tasks on their own tab
-    const orchestrators = hub.registry.list().filter(a => a.role === 'orchestrator' && a.status !== 'disconnected')
+    // Nudge orchestrators about stale tasks — only about tasks on their own tab.
+    // Skipped when the author let the orchestrator manage agents: it owns the
+    // team's health then (get_agents / send_message / manage_agents), so Cog's
+    // stale-task auto-ping is just noise in its context.
+    const orchestrators = agentControlStore?.isEnabled()
+      ? []
+      : hub.registry.list().filter(a => a.role === 'orchestrator' && a.status !== 'disconnected')
     for (const orch of orchestrators) {
       // Tab isolation: only alert orchestrators about stale tasks on their own tab
       const relevantStale = alertableTasks.filter(t => {
@@ -2574,6 +2702,7 @@ async function createWorkspaceContext(workspaceId: string, projectPath: string):
   const proposalsStore = new ProposalsStore(db)
   const schedulesStore = new SchedulesStore(db)
   const autonomyStore = new AutonomyStore(db)
+  const agentControlStore = new AgentControlStore(db)
   const boardStore = new BoardStore(db)
   const boardAppearanceStore = new BoardAppearanceStore(db)
   const rosterStore = new AgentRosterStore(db)
@@ -2672,7 +2801,13 @@ async function createWorkspaceContext(workspaceId: string, projectPath: string):
     // (default 'high'). 'none' disables entirely.
     const settings = loadSettings()
     const threshold = (settings.inboxNotifyThreshold || 'high') as NotificationThreshold
-    if (threshold !== 'none' && meetsThreshold(msg.priority, threshold)) {
+    const asksAuthor = (Array.isArray(msg.choices) && msg.choices.length > 0) ||
+      msg.tags.some(t => t.startsWith('proposal:'))
+    if (asksAuthor) {
+      // A question or a request the author must answer always pings, whatever
+      // the threshold and whichever workspace is active.
+      pingAuthor(`${msg.agentName} is asking you`, msg.message, workspaceId)
+    } else if (threshold !== 'none' && meetsThreshold(msg.priority, threshold)) {
       try {
         const n = new Notification({
           title: `Inbox · ${msg.priority.toUpperCase()} from ${msg.agentName}`,
@@ -2736,6 +2871,8 @@ async function createWorkspaceContext(workspaceId: string, projectPath: string):
       mainWindow.show()
       mainWindow.flashFrame(true)
     }
+    // Requests mirrored to the inbox ping from there; ping the rest here.
+    if (proposal.kind === 'schedule') pingAuthor(`${proposal.proposedBy} is asking you`, proposal.summary, workspaceId)
   }
   hub.proposalsChannel.onProposalResolved = (proposal) => {
     proposalsStore.updateStatus(
@@ -2875,6 +3012,37 @@ async function createWorkspaceContext(workspaceId: string, projectPath: string):
       if (!sleeper) return { ok: false }
       teardownSleepingAgent(sleeper)
       return { ok: true }
+    },
+    // manage_agents: gated by the author's per-workspace permission, scoped to
+    // THIS workspace's registry (live and sleeping agents alike).
+    controlAllowed: () => agentControlStore.isEnabled(),
+    resolve: (nameOrId) => {
+      const lower = nameOrId.toLowerCase()
+      const a = hub.registry.list().find(x => x.id === nameOrId || x.name.toLowerCase() === lower)
+      return a && a.name !== 'user' ? { id: a.id, name: a.name, tabId: a.tabId } : null
+    },
+    // Killed list (graveyard) of THIS workspace, for the restore action.
+    resolveKilled: (nameOrId) => {
+      const lower = nameOrId.toLowerCase()
+      const k = graveyardStore.list().find(x => x.config.id === nameOrId || x.config.name.toLowerCase() === lower)
+      return k ? { id: k.config.id, name: k.config.name } : null
+    },
+    listKilled: () => graveyardStore.list().map(k => ({
+      name: k.config.name, role: k.config.role, cli: k.config.cli, killedAt: k.killedAt,
+      resumable: !!(k.config.sessionStarted && k.config.sessionId)
+    })),
+    control: (action, agentId) => runAgentControl(action, agentId, workspaceId),
+    // Grant only ever runs after the author's OK (terminal code or approval).
+    grantControl: () => {
+      agentControlStore.set(true)
+      if (contextRegistry.isActive(workspaceId)) sendToUi(IPC.AGENT_CONTROL_GRANT_CODE, { proposalId: null, code: null, enabled: true })
+    },
+    // The code goes ONLY to the author: native notification + the Cog popup.
+    // It is never written to the inbox, the request record or Telegram.
+    announceGrantCode: (request, code) => {
+      pingAuthor(`${request.proposedBy} asks for agent control`,
+        `Approve in Cog, or say this code to ${request.proposedBy} in its terminal: ${code}`, workspaceId)
+      sendToUi(IPC.AGENT_CONTROL_GRANT_CODE, { proposalId: request.id, code })
     }
   }
 
@@ -2954,6 +3122,7 @@ async function createWorkspaceContext(workspaceId: string, projectPath: string):
       proposals: proposalsStore,
       schedules: schedulesStore,
       autonomy: autonomyStore,
+      agentControl: agentControlStore,
       board: boardStore,
       boardAppearance: boardAppearanceStore,
       roster: rosterStore,
@@ -3337,36 +3506,13 @@ function setupIPC(): void {
   ipcMain.handle(IPC.AGENT_RESTORE, (_event, agentId: string): { ok: true } | { ok: false; error: string } => {
     const ctx = contextRegistry.getActive()
     if (!ctx) return { ok: false, error: 'No active workspace' }
-    const cfg = ctx.stores.graveyard.take(agentId)
-    if (!cfg) return { ok: false, error: 'Agent is not in the killed list' }
-    if (agents.has(cfg.id) || ctx.hub.registry.get(cfg.name)) {
-      ctx.stores.graveyard.save(cfg)
-      return { ok: false, error: `An agent named "${cfg.name}" is already in this workspace` }
-    }
-    cfg.tabId = ctx.workspaceId
-    cfg.sleeping = false
-    delete cfg.sleptAt
-    manualKills.delete(cfg.id)
-    try {
-      if (cfg.sessionStarted) {
-        handleSpawnAgent(cfg, {
-          reconnect: true,
-          onWorktree: (r) => reconnectWorktreeNote(r).replace('<slug>', agentSlug(cfg.name))
-        })
-      } else {
-        handleSpawnAgent(cfg)
-      }
-      console.log(`Agent "${cfg.name}" restored from the killed list`)
-      return { ok: true }
-    } catch (err: any) {
-      ctx.stores.graveyard.save(cfg)
-      return { ok: false, error: err?.message ?? String(err) }
-    }
+    return restoreKilledAgent(ctx, agentId)
   })
 
   ipcMain.handle(IPC.AGENT_FORGET_KILLED, (_event, agentId: string) => {
     contextRegistry.getActive()?.stores.graveyard.forget(agentId)
   })
+
 
   ipcMain.handle(IPC.AGENT_SLEEP, (_event, agentId: string) => sleepAgent(agentId, 'user'))
   ipcMain.handle(IPC.AGENT_WAKE, (_event, agentId: string) => wakeAgent(agentId, 'user'))
@@ -3663,6 +3809,24 @@ function setupIPC(): void {
     return v
   })
 
+  // Per-workspace canvas layout (JSON). Load is synchronous (sendSync) so the
+  // renderer's stores hydrate before first paint; saves are fire-and-forget.
+  const layoutPathFor = (tabId: string): string =>
+    layoutFilePath(app.getPath('userData'), tabId, workspaceManager?.projectPathFor(tabId) ?? null)
+  ipcMain.on(IPC.LAYOUT_LOAD_SYNC, (e, tabId: unknown) => {
+    e.returnValue = typeof tabId === 'string' && tabId ? readLayout(layoutPathFor(tabId)) : null
+  })
+  ipcMain.on(IPC.LAYOUT_SAVE, (_e, tabId: unknown, layout: unknown) => {
+    if (typeof tabId === 'string' && tabId) writeLayout(layoutPathFor(tabId), layout)
+  })
+
+  // Agent-control permission (per workspace): may the orchestrator use manage_agents?
+  ipcMain.handle(IPC.AGENT_CONTROL_GET, () => agentControlStore?.get() ?? { enabled: false })
+  ipcMain.handle(IPC.AGENT_CONTROL_SET, (_e, enabled: boolean) => {
+    if (!agentControlStore) return { enabled: false }
+    return agentControlStore.set(enabled === true)
+  })
+
   // ── Inbox IPC ──────────────────────────────────────────────────────────────
   ipcMain.handle(IPC.INBOX_LIST, () => hub?.inboxChannel.readAll() ?? [])
   ipcMain.handle(IPC.INBOX_MARK_READ, (_event, id: string) => {
@@ -3724,6 +3888,8 @@ function setupIPC(): void {
     if (proposal.status !== 'pending') {
       return { success: false, error: `Proposal already ${proposal.status}` }
     }
+    // Schedules and agent-control requests carry no agents to edit.
+    if (proposal.kind !== 'team') return approveProposalById(payload.proposalId)
     if (!Array.isArray(payload.agents) || payload.agents.length === 0) {
       hub.proposalsChannel.resolve(payload.proposalId, 'rejected', 'No agents selected')
       return { success: false, error: 'No agents selected' }
@@ -3781,8 +3947,8 @@ function setupIPC(): void {
     // Tell the orchestrator the user said no, with their feedback if provided
     try {
       const note = payload.feedback
-        ? `User rejected your team proposal. Feedback: ${payload.feedback}`
-        : 'User rejected your team proposal.'
+        ? `User rejected your ${proposalNoun(resolved)}. Feedback: ${payload.feedback}`
+        : `User rejected your ${proposalNoun(resolved)}.`
       hub.messages.send('user', resolved.proposedBy, note)
     } catch { /* orchestrator may not be reachable */ }
     return { success: true }

@@ -21,6 +21,12 @@ export function parseProposalCallback(data: string): { action: ProposalAction; i
 
 /** The card shown when a proposal first arrives (buttons attached separately). */
 export function formatProposalMessage(p: ProposalView): string {
+  if (p.kind === 'control-grant') {
+    return [`🔐 ${p.proposedBy} asks for permission:`, p.summary, '', 'Approve to grant it, or reject.'].join('\n')
+  }
+  if (p.kind === 'agent-control') {
+    return [`🛠️ ${p.proposedBy} asks to:`, p.summary, '', 'Approve to let it proceed, or reject.'].join('\n')
+  }
   const noun = p.kind === 'schedule' ? 'schedule' : 'team'
   const lines = [
     `🧩 ${p.proposedBy} is proposing a ${noun}:`,

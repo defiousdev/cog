@@ -1,4 +1,4 @@
-import type { AgentConfig, AgentState, AgentTheme, HubInfo, PinboardTask, InfoEntry, WorkspacePreset, WorkspaceTheme, Skill, CreateScheduleInput, EditScheduleInput, CommunityTeam, CommunityTeamListItem, CommunityAgent, CommunityCategory, CommunityTheme, CommunityThemeListItem, RespawnResult, InboxMessage, NotificationThreshold, TeamProposal, TelegramStatus, TelegramTopicsStatus } from '../shared/types'
+import type { AgentConfig, AgentState, AgentTheme, HubInfo, PinboardTask, InfoEntry, WorkspacePreset, WorkspaceTheme, Skill, CreateScheduleInput, EditScheduleInput, CommunityTeam, CommunityTeamListItem, CommunityAgent, CommunityCategory, CommunityTheme, CommunityThemeListItem, RespawnResult, InboxMessage, NotificationThreshold, TeamProposal, TelegramStatus, TelegramTopicsStatus, WorkspaceLayout } from '../shared/types'
 
 declare global {
   interface Window {
@@ -159,6 +159,11 @@ declare global {
       getProject: () => Promise<{ path: string; name: string; lastOpened: string } | null>
       // Project autonomy
       getAutonomy: () => Promise<{ sessionExpiresAt: number | null }>
+      getAgentControl: () => Promise<{ enabled: boolean }>
+      setAgentControl: (enabled: boolean) => Promise<{ enabled: boolean }>
+      onAgentControlGrantCode: (callback: (e: { proposalId: string | null; code: string | null; enabled?: boolean }) => void) => () => void
+      loadLayoutSync: (tabId: string) => WorkspaceLayout | null
+      saveLayout: (tabId: string, layout: WorkspaceLayout) => void
       startAutonomySession: (hours: number) => Promise<{ sessionExpiresAt: number | null }>
       endAutonomySession: () => Promise<{ sessionExpiresAt: number | null }>
       onAutonomyChanged: (callback: (a: { sessionExpiresAt: number | null }) => void) => () => void

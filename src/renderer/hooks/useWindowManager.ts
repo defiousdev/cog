@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef } from 'react'
-import { nextSpawnBounds } from '../window-layout'
+import { nextSpawnBounds, type Bounds } from '../window-layout'
 import { clampZoom, fitViewport, type Viewport } from '../canvas-math'
 
 export interface WindowState {
@@ -17,7 +17,10 @@ export interface WindowState {
 
 let nextZ = 1
 
-export function useWindowManager() {
+/** Looks up a window's saved bounds (per workspace layout); null = tile it. */
+export type BoundsResolver = (id: string, tabId?: string) => Bounds | null
+
+export function useWindowManager(restoreBounds?: { current: BoundsResolver | null }) {
   const [windows, setWindows] = useState<Map<string, WindowState>>(new Map())
 
   const [zoom, setZoomState] = useState(0.9)
@@ -95,6 +98,16 @@ export function useWindowManager() {
   const addWindow = useCallback((id: string, title: string, statusColor?: string, tabId?: string) => {
     setWindows(prev => {
       const next = new Map(prev)
+      // Restore where the user last left this window in this workspace.
+      const saved = restoreBounds?.current?.(id, tabId)
+      if (saved) {
+        next.set(id, {
+          id, title, statusColor, tabId,
+          x: saved.x, y: saved.y, width: saved.width, height: saved.height,
+          zIndex: ++nextZ, minimized: false
+        })
+        return next
+      }
       // Only tile against windows in the same tab.
       const tabWins = tabId ? Array.from(next.values()).filter(w => w.tabId === tabId) : Array.from(next.values())
       const z = zoomRef.current
@@ -124,7 +137,7 @@ export function useWindowManager() {
       })
       return next
     })
-  }, []) // stable — uses refs, no zoom/pan in deps
+  }, []) // stable — uses refs (incl. restoreBounds), no zoom/pan in deps
 
   const addWindowAt = useCallback((id: string, title: string, x: number, y: number, width: number, height: number, statusColor?: string, tabId?: string) => {
     setWindows(prev => {

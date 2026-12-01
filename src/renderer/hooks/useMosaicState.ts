@@ -1,5 +1,8 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { mosaicStore, type MosaicTabState } from '../mosaic-store'
+import type { MosaicTabState } from '../mosaic-store'
+import { layoutFile } from '../layout-file'
+
+const mosaicStore = layoutFile.mosaic
 import type { MosaicNode } from '../mosaic-tree'
 import { closedPanesPatch, deriveMosaicTree, visibleMaximizedId, type DerivedTree } from '../mosaic-view-state'
 

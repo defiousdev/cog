@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from 'express'
+import { randomInt, timingSafeEqual } from 'crypto'
 import * as fs from 'fs'
 import * as path from 'path'
 import { resolveProjectPath as resolveProjectPathShared } from '../shared/project-path'
@@ -10,7 +11,7 @@ import type { InfoChannel } from './info-channel'
 import type { InboxChannel } from './inbox-channel'
 import type { ProposalsChannel } from './proposals-channel'
 import type { GroupManager } from './group-manager'
-import type { AgentConfig, InboxPriority } from '../../shared/types'
+import type { AgentConfig, AgentControlAction, InboxPriority } from '../../shared/types'
 import type { MessageStore } from '../db/message-store'
 import { validateAgentScheduleRequest } from '../scheduler/scheduler-helpers'
 import { sleepingMessageNote, sleepingBroadcastNote } from '../sleep/sleep-notes'
@@ -52,6 +53,30 @@ export interface BoardBridge {
 export interface AgentBridge {
   /** Tear down a live agent by name or id. ok=false when no such agent. */
   close: (nameOrId: string) => { ok: boolean }
+  /** Author's per-workspace permission for manage_agents. */
+  controlAllowed?: () => boolean
+  /** Resolve a live or sleeping agent by name or id. */
+  resolve?: (nameOrId: string) => { id: string; name: string; tabId?: string } | null
+  /** Resolve an agent in this workspace's killed list (for restore). */
+  resolveKilled?: (nameOrId: string) => { id: string; name: string } | null
+  /** This workspace's killed list, newest first. */
+  listKilled?: () => Array<{ name: string; role: string; cli: string; killedAt: string; resumable: boolean }>
+  /** Turn agent control on for this workspace — only after the author's OK. */
+  grantControl?: () => void
+  /** Show the author (never the agent) the code that confirms a grant. */
+  announceGrantCode?: (request: { id: string; proposedBy: string; summary: string }, code: string) => void
+  /** Run one agent-control action against a resolved agent id. */
+  control?: (action: AgentControlAction, agentId: string) => { ok: boolean; error?: string }
+}
+
+const GRANT_CODE_TTL_MS = 10 * 60_000
+const GRANT_MAX_ATTEMPTS = 5
+
+const AGENT_CONTROL_ACTIONS: readonly AgentControlAction[] = ['close', 'restart', 'sleep', 'wake', 'restore']
+
+export function describeAgentControl(action: AgentControlAction, names: string[], reason?: string): string {
+  const verb = { close: 'Close', restart: 'Restart', sleep: 'Put to sleep', wake: 'Wake', restore: 'Restore (from the killed list)' }[action]
+  return `${verb} ${names.join(', ')}${reason ? ` — ${reason}` : ''}`
 }
 
 export function createRoutes(
@@ -469,6 +494,210 @@ export function createRoutes(
       }
     }
     res.json({ closed, blocked, notFound })
+  })
+
+  // --- Agent control (manage_agents) ---
+  // Orchestrator-only, and only when the author enabled agent control for this
+  // workspace. The orchestrator always asks first: the first call files a
+  // pending request (modal / inbox / Telegram, with a ping) and tells the agent
+  // to ask the author in its terminal too. The author answers either way:
+  //   - approval surfaces → approveProposalById executes it;
+  //   - terminal → the orchestrator calls again with userConfirmed + requestId.
+  // An armed autonomous session executes immediately (like close_agents).
+  router.post('/agents/control', (req: Request, res: Response) => {
+    const { requestedBy, action, targets, reason, userConfirmed, requestId } = req.body ?? {}
+    if (typeof requestedBy !== 'string' || !requestedBy.trim()) { res.status(400).json({ error: 'requestedBy required' }); return }
+    if (!AGENT_CONTROL_ACTIONS.includes(action)) {
+      res.status(400).json({ error: `action must be one of ${AGENT_CONTROL_ACTIONS.join(', ')}` }); return
+    }
+    if (!Array.isArray(targets) || targets.length === 0) { res.status(400).json({ error: 'targets must be a non-empty array' }); return }
+    const requester = registry.get(requestedBy)
+    if (!requester) { res.status(404).json({ error: `Agent '${requestedBy}' not registered` }); return }
+    if (!isOrchestratorRole(requester.role)) {
+      res.status(403).json({ error: `manage_agents is restricted to agents with role 'orchestrator' (yours: '${requester.role}')` })
+      return
+    }
+    const bridge = getAgentBridge?.()
+    if (!bridge?.controlAllowed || !bridge.resolve || !bridge.control) { res.status(503).json({ error: 'Agent control unavailable' }); return }
+    if (!bridge.controlAllowed()) {
+      res.status(403).json({
+        error: 'The author has not allowed orchestrator agent control in this workspace. Call request_agent_control to ask them for it (they grant it in Cog or by reading you a code in your terminal), or ask them to do it by hand.'
+      })
+      return
+    }
+
+    const safeReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : undefined
+    const resolved: Array<{ id: string; name: string }> = []
+    const blocked: string[] = []
+    const notFound: string[] = []
+    for (const t of targets) {
+      if (typeof t !== 'string' || !t.trim()) continue
+      // restore targets live in the killed list, not the registry
+      const r = action === 'restore' ? (bridge.resolveKilled?.(t.trim()) ?? null) : bridge.resolve(t.trim())
+      if (!r) { notFound.push(t); continue }
+      if (r.id === requester.id) { blocked.push(t); continue }
+      if (!resolved.some(x => x.id === r.id)) resolved.push({ id: r.id, name: r.name })
+    }
+    if (resolved.length === 0) {
+      res.status(400).json({ error: 'No actionable targets (you cannot target yourself).', blocked, notFound })
+      return
+    }
+
+    // A terminal answer settles an existing request; validate it first.
+    let pending: ReturnType<NonNullable<typeof proposalsChannel>['get']> = null
+    if (typeof requestId === 'string' && requestId) {
+      pending = proposalsChannel?.get(requestId) ?? null
+      if (!pending || pending.kind !== 'agent-control') { res.status(404).json({ error: `Request ${requestId} not found` }); return }
+      if (pending.proposedBy.toLowerCase() !== requestedBy.trim().toLowerCase()) {
+        res.status(403).json({ error: 'That request belongs to another agent' }); return
+      }
+      if (pending.status !== 'pending') {
+        res.status(409).json({ error: `The author already ${pending.status} request ${requestId} — do not act on it.` }); return
+      }
+    }
+
+    const autonomous = getScheduleBridge?.()?.autonomyEnabled() === true
+    if (userConfirmed === true || autonomous) {
+      const results = resolved.map(t => ({ name: t.name, ...bridge.control!(action, t.id) }))
+      if (pending && proposalsChannel) {
+        try { proposalsChannel.resolve(pending.id, 'approved', 'Confirmed by the author in the orchestrator terminal') } catch { /* raced */ }
+      }
+      const done = results.filter(r => r.ok).map(r => r.name)
+      if (inboxChannel && done.length > 0) {
+        try {
+          const how = userConfirmed === true ? 'confirmed in terminal' : 'autonomous session'
+          inboxChannel.postMessage(requester.id, requestedBy, `🛠️ ${describeAgentControl(action, done, safeReason)} (${how})`,
+            'high', ['agent-control'], requester.tabId)
+        } catch (err: any) {
+          console.error('[hub:agent-control] failed to post audit note:', err?.message)
+        }
+      }
+      res.json({ status: 'executed', action, results, blocked, notFound })
+      return
+    }
+
+    if (!proposalsChannel) { res.status(503).json({ error: 'Proposals unavailable' }); return }
+    const summary = describeAgentControl(action, resolved.map(t => t.name), safeReason)
+    let request
+    try {
+      request = proposalsChannel.createAgentControlRequest(requestedBy, summary,
+        { action, targets: resolved, reason: safeReason }, requester.tabId)
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Invalid request' }); return
+    }
+    if (inboxChannel) {
+      try {
+        inboxChannel.postMessage(requester.id, requestedBy, `🛠️ ${requestedBy} asks: ${summary}`, 'high',
+          [`proposal:${request.id}`, 'agent-control'], requester.tabId)
+      } catch (err: any) {
+        console.error('[hub:agent-control] failed to mirror request to inbox:', err?.message)
+      }
+    }
+    res.json({
+      status: 'awaiting_author', requestId: request.id, blocked, notFound,
+      next: `Now ask the author directly in your terminal: "${summary} — may I?". They can answer there or in the Cog approval popup / inbox / Telegram. If they say yes in the terminal, call manage_agents again with the same action and targets plus userConfirmed: true and requestId: "${request.id}". If they answer in Cog you will get a message. Do nothing until one of those happens.`
+    })
+  })
+
+  // --- Agent-control grant (request_agent_control) ---
+  // The orchestrator may ASK for agent control; only the author grants it.
+  // Two ways: approve the request in Cog (popup / Telegram), or read the
+  // orchestrator a one-time 6-digit code in its terminal. The code is shown
+  // only to the author (via announceGrantCode) and kept here in memory — never
+  // in the request record, the inbox or any tool result — so the agent cannot
+  // grant itself: without the author it never sees the code.
+  let grant: { requestId: string; requestedBy: string; code: string; expiresAt: number; attempts: number } | null = null
+
+  router.post('/agents/control/permission', (req: Request, res: Response) => {
+    const { requestedBy, code, reason } = req.body ?? {}
+    if (typeof requestedBy !== 'string' || !requestedBy.trim()) { res.status(400).json({ error: 'requestedBy required' }); return }
+    const requester = registry.get(requestedBy)
+    if (!requester) { res.status(404).json({ error: `Agent '${requestedBy}' not registered` }); return }
+    if (!isOrchestratorRole(requester.role)) {
+      res.status(403).json({ error: `request_agent_control is restricted to agents with role 'orchestrator' (yours: '${requester.role}')` })
+      return
+    }
+    const bridge = getAgentBridge?.()
+    if (!bridge?.controlAllowed || !bridge.grantControl || !bridge.announceGrantCode || !proposalsChannel) {
+      res.status(503).json({ error: 'Agent control unavailable' }); return
+    }
+    if (bridge.controlAllowed()) { grant = null; res.json({ status: 'already_enabled' }); return }
+
+    const now = Date.now()
+    // Drop a grant that expired or was settled elsewhere (approved/rejected in Cog).
+    if (grant) {
+      const p = proposalsChannel.get(grant.requestId)
+      if (!p || p.status !== 'pending' || now > grant.expiresAt) {
+        if (p && p.status === 'pending') { try { proposalsChannel.resolve(p.id, 'expired') } catch { /* raced */ } }
+        grant = null
+      }
+    }
+
+    if (code !== undefined && code !== null && code !== '') {
+      if (!grant || grant.requestedBy.toLowerCase() !== requestedBy.trim().toLowerCase()) {
+        res.status(409).json({ error: 'No pending permission request of yours (it may have expired or been answered). Call request_agent_control again without a code.' })
+        return
+      }
+      const given = Buffer.from(String(code).replace(/\s+/g, ''))
+      const want = Buffer.from(grant.code)
+      if (given.length !== want.length || !timingSafeEqual(given, want)) {
+        grant.attempts++
+        const left = GRANT_MAX_ATTEMPTS - grant.attempts
+        if (left <= 0) {
+          try { proposalsChannel.resolve(grant.requestId, 'expired', 'Too many wrong codes') } catch { /* raced */ }
+          grant = null
+          res.status(403).json({ error: 'Wrong code. Too many attempts — the request was cancelled.' })
+          return
+        }
+        res.status(403).json({ error: `Wrong code (${left} attempt${left === 1 ? '' : 's'} left). Use only the code the author gives you.` })
+        return
+      }
+      bridge.grantControl()
+      try { proposalsChannel.resolve(grant.requestId, 'approved', 'Granted by the author with the terminal code') } catch { /* raced */ }
+      grant = null
+      if (inboxChannel) {
+        try {
+          inboxChannel.postMessage(requester.id, requestedBy, `🔐 Agent control granted to ${requestedBy} (code confirmed in terminal). Turn it off in Settings → Agent autonomy.`,
+            'high', ['agent-control'], requester.tabId)
+        } catch { /* audit is best-effort */ }
+      }
+      res.json({ status: 'enabled' })
+      return
+    }
+
+    // No code: open (or re-announce) the request.
+    if (!grant || grant.requestedBy.toLowerCase() !== requestedBy.trim().toLowerCase()) {
+      if (grant) { try { proposalsChannel.resolve(grant.requestId, 'expired', 'Superseded') } catch { /* raced */ } }
+      const safeReason = typeof reason === 'string' && reason.trim() ? ` — ${reason.trim().slice(0, 300)}` : ''
+      let request
+      try {
+        request = proposalsChannel.createControlGrantRequest(requestedBy,
+          `Let ${requestedBy} close / restart / sleep / wake / restore agents in this workspace (it still asks before each action)${safeReason}`,
+          requester.tabId)
+      } catch (err: any) {
+        res.status(400).json({ error: err?.message || 'Invalid request' }); return
+      }
+      grant = { requestId: request.id, requestedBy: requestedBy.trim(), code: String(randomInt(0, 1_000_000)).padStart(6, '0'), expiresAt: now + GRANT_CODE_TTL_MS, attempts: 0 }
+    }
+    const pending = proposalsChannel.get(grant.requestId)!
+    bridge.announceGrantCode({ id: pending.id, proposedBy: pending.proposedBy, summary: pending.summary }, grant.code)
+    res.json({
+      status: 'awaiting_author', requestId: grant.requestId,
+      next: 'Ask the author in your terminal whether they grant you agent control. Cog is showing them a 6-digit code (you cannot see it). If they agree in the terminal they will read you the code — call request_agent_control again with code set to it. If they approve in Cog you will get a message. Never guess the code; the request expires in 10 minutes.'
+    })
+  })
+
+  // Orchestrator-only read of this workspace's killed list, so it knows what
+  // manage_agents({action:'restore'}) can bring back. Same permission gate.
+  router.get('/agents/killed', (req: Request, res: Response) => {
+    const requestedBy = String(req.query.requestedBy ?? '')
+    const requester = registry.get(requestedBy)
+    if (!requester) { res.status(404).json({ error: `Agent '${requestedBy}' not registered` }); return }
+    if (!isOrchestratorRole(requester.role)) { res.status(403).json({ error: 'list_killed_agents is restricted to orchestrators' }); return }
+    const bridge = getAgentBridge?.()
+    if (!bridge?.listKilled || !bridge.controlAllowed) { res.status(503).json({ error: 'Agent control unavailable' }); return }
+    if (!bridge.controlAllowed()) { res.status(403).json({ error: 'The author has not allowed orchestrator agent control in this workspace.' }); return }
+    res.json(bridge.listKilled())
   })
 
   // --- Schedule routes ---

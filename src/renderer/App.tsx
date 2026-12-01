@@ -3,7 +3,6 @@ import { TopBar } from './components/TopBar'
 import { Workspace } from './components/Workspace'
 import { MosaicView } from './components/MosaicView'
 import { useMosaicState } from './hooks/useMosaicState'
-import { mosaicStore } from './mosaic-store'
 import { leafIds } from './mosaic-tree'
 import { SpawnDialog } from './components/SpawnDialog'
 import { PresetDialog } from './components/PresetDialog'
@@ -11,9 +10,11 @@ import { BugReportDialog } from './components/BugReportDialog'
 import { SettingsDialog } from './components/SettingsDialog'
 import { HelpDialog } from './components/HelpDialog'
 import { ProjectPickerDialog } from './components/ProjectPickerDialog'
-import { useWindowManager } from './hooks/useWindowManager'
-import { loadWindowBounds, saveWindowBounds, deleteWindowBounds } from './window-layout'
-import { viewportStore } from './viewport-store'
+import { useWindowManager, type BoundsResolver } from './hooks/useWindowManager'
+import { deleteWindowBounds } from './window-layout'
+import { layoutFile } from './layout-file'
+
+const viewportStore = layoutFile.viewport
 import { focusTerminal, terminalRegistry } from './components/TerminalWindow'
 import { useAgents } from './hooks/useAgents'
 import { killConfirmText } from './killed-agents'
@@ -66,6 +67,11 @@ export function App(): React.ReactElement {
   const [tabs, setTabs] = useState<WorkspaceTab[]>([{ id: 'tab-default', name: 'Workspace 1' }])
   const [activeTabId, setActiveTabId] = useState('tab-default')
   const [pendingProposal, setPendingProposal] = useState<TeamProposal | null>(null)
+  // One-time codes for orchestrator permission requests, shown only here.
+  const [grantCodes, setGrantCodes] = useState<Record<string, string>>({})
+  useEffect(() => window.electronAPI.onAgentControlGrantCode(({ proposalId, code }) => {
+    if (proposalId && code) setGrantCodes(prev => ({ ...prev, [proposalId]: code }))
+  }), [])
   const [inboxUnreadCount, setInboxUnreadCount] = useState(0)
   const [showSpawnDialog, setShowSpawnDialog] = useState(false)
   const [showPresetDialog, setShowPresetDialog] = useState(false)
@@ -94,13 +100,18 @@ export function App(): React.ReactElement {
   const [links, setLinks] = useState<Array<{ from: string; to: string }>>([])
   const [groups, setGroups] = useState<AgentGroup[]>([])
   const [linkDraggingFrom, setLinkDraggingFrom] = useState<string | null>(null)
+  const boundsResolverRef = React.useRef<BoundsResolver | null>(null)
   const {
     windows, zoom, pan,
     addWindow, addWindowAt, removeWindow, focusWindow, minimizeWindow,
     setZoom, setPan, applyViewport, setViewportSize,
     updateWindowPosition, updateWindowSize, zoomToFit
-  } = useWindowManager()
+  } = useWindowManager(boundsResolverRef)
   const { agents, spawnAgent, killAgent, getStatusColor, killedAgents, refreshKilled, restoreAgent, forgetKilledAgent } = useAgents()
+  // Every window (agent or panel) reopens where it was last left in its
+  // workspace — see layout-file.ts (<project>/.cog/layout.json).
+  boundsResolverRef.current = (id, tabId) =>
+    layoutFile.windowBounds(tabId || activeTabId, id, agents.find(a => a.id === id)?.name)
 
   // Restore persisted workspaces (folder-bound tabs) on launch.
   useEffect(() => {
@@ -320,8 +331,7 @@ export function App(): React.ReactElement {
   const handleCloseTab = useCallback(async (tabId: string) => {
     if (tabs.length <= 1) return
     await window.electronAPI.closeTab(tabId)
-    viewportStore.remove(tabId)
-    mosaicStore.remove(tabId)
+    layoutFile.forget(tabId)
     setTabs(prev => prev.filter(t => t.id !== tabId))
     if (activeTabId === tabId) {
       const remaining = tabs.filter(t => t.id !== tabId)
@@ -691,30 +701,30 @@ export function App(): React.ReactElement {
       const tab = agent.tabId || activeTabId
       const title = isRac ? `${agent.name} (R.A.C.)` : `${agent.name} (${agent.cli})`
       const color = isRac ? '#4a9eff' : getStatusColor(agent.status)
-      // Restore the window where the user last left it (persisted per agent id,
-      // stable across a respawn); otherwise tile it via addWindow.
-      const saved = loadWindowBounds(agent.id)
-      if (saved) {
-        addWindowAt(agent.id, title, saved.x, saved.y, saved.width, saved.height, color, tab)
-      } else {
-        addWindow(agent.id, title, color, tab)
-      }
+      // addWindow restores the workspace's saved bounds, else tiles it.
+      addWindow(agent.id, title, color, tab)
     }
-  }, [agents, windows, addWindow, addWindowAt, activeTabId, getStatusColor])
+  }, [agents, windows, addWindow, activeTabId, getStatusColor])
 
-  // Persist agent window positions/sizes (debounced) so a restored team returns
-  // to where you left it. Only agent windows (keyed by agent id) — panels excluded.
+  // Persist every window's position/size (agents AND panels) into its
+  // workspace's layout file, debounced, so the arrangement survives restarts.
   useEffect(() => {
-    const agentIds = new Set(agents.map(a => a.id))
     const t = setTimeout(() => {
+      const byTab = new Map<string, Array<{ id: string; agentName?: string; bounds: { x: number; y: number; width: number; height: number } }>>()
       for (const w of windows) {
-        if (agentIds.has(w.id)) {
-          saveWindowBounds(w.id, { x: w.x, y: w.y, width: w.width, height: w.height })
-        }
+        const tab = w.tabId || activeTabId
+        const list = byTab.get(tab) ?? []
+        list.push({
+          id: w.id,
+          agentName: agents.find(a => a.id === w.id)?.name,
+          bounds: { x: w.x, y: w.y, width: w.width, height: w.height }
+        })
+        byTab.set(tab, list)
       }
+      for (const [tab, list] of byTab) layoutFile.saveWindows(tab, list)
     }, 400)
     return () => clearTimeout(t)
-  }, [windows, agents])
+  }, [windows, agents, activeTabId])
 
   // Mobile workshop drag/resize → apply window updates here
   useEffect(() => {
@@ -980,6 +990,7 @@ export function App(): React.ReactElement {
           {pendingProposal && (
             <TeamProposalDialog
               proposal={pendingProposal}
+              grantCode={grantCodes[pendingProposal.id]}
               activeTabId={activeTabId}
               onClose={() => setPendingProposal(null)}
               onApproved={(spawned) => layoutTeamInGrid(spawned)}

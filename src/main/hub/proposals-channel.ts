@@ -1,5 +1,5 @@
 import { v4 as uuid } from 'uuid'
-import type { ProposedAgent, SchedulePayload, TeamProposal, TeamProposalStatus } from '../../shared/types'
+import type { AgentControlPayload, ProposedAgent, SchedulePayload, TeamProposal, TeamProposalStatus } from '../../shared/types'
 
 const MAX_AGENTS_PER_PROPOSAL = 24
 const MAX_SUMMARY_SIZE = 2 * 1024
@@ -122,6 +122,48 @@ export class ProposalsChannel {
       id: uuid(), proposedBy, summary, agents: [], status: 'pending',
       createdAt: new Date().toISOString(), tabId: tabId ?? undefined,
       kind: 'schedule', payload
+    }
+    this.proposals.unshift(proposal)
+    this.onProposalAdded?.(proposal)
+    return proposal
+  }
+
+  /**
+   * Create a pending request for the author to GRANT the orchestrator agent
+   * control. Carries no secret — the confirmation code lives only in the hub
+   * route's memory and is shown to the author, never stored here.
+   */
+  createControlGrantRequest(proposedBy: string, summary: string, tabId?: string): TeamProposal {
+    if (!summary || typeof summary !== 'string') throw new Error('summary is required')
+    const proposal: TeamProposal = {
+      id: uuid(), proposedBy, summary: summary.slice(0, MAX_SUMMARY_SIZE), agents: [], status: 'pending',
+      createdAt: new Date().toISOString(), tabId: tabId ?? undefined, kind: 'control-grant'
+    }
+    this.proposals.unshift(proposal)
+    this.onProposalAdded?.(proposal)
+    return proposal
+  }
+
+  /**
+   * Create a pending agent-control request (orchestrator asks to close /
+   * restart / sleep / wake agents). The author answers it here OR in the
+   * orchestrator's terminal — see the /agents/control route.
+   */
+  createAgentControlRequest(
+    proposedBy: string,
+    summary: string,
+    control: AgentControlPayload,
+    tabId?: string
+  ): TeamProposal {
+    if (!summary || typeof summary !== 'string') throw new Error('summary is required')
+    if (summary.length > MAX_SUMMARY_SIZE) throw new Error(`summary exceeds max size of ${MAX_SUMMARY_SIZE} bytes`)
+    if (!control || !Array.isArray(control.targets) || control.targets.length === 0) {
+      throw new Error('control.targets must be a non-empty array')
+    }
+    const proposal: TeamProposal = {
+      id: uuid(), proposedBy, summary, agents: [], status: 'pending',
+      createdAt: new Date().toISOString(), tabId: tabId ?? undefined,
+      kind: 'agent-control', control
     }
     this.proposals.unshift(proposal)
     this.onProposalAdded?.(proposal)

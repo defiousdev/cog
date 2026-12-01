@@ -7,12 +7,12 @@ import { agentSlug } from '../shared/agent-worktree-defaults'
 export function buildInitialPrompt(config: AgentConfig, projectRoot?: string): string {
   const isOrchestrator = (config.role || '').trim().toLowerCase() === 'orchestrator'
   const baseTools = `send_message, get_messages, get_agents, read_ceo_notes, get_agent_output, post_task, read_tasks, claim_task, complete_task, abandon_task, get_task, post_info, read_info, delete_info, update_info, update_status, get_message_history, ack_messages, read_file, write_file, list_directory`
-  const orchestratorTools = isOrchestrator ? `, notify_user, propose_team` : ''
+  const orchestratorTools = isOrchestrator ? `, notify_user, ask_user, propose_team, manage_agents, list_killed_agents, request_agent_control` : ''
   const lines = [
     `You are "${config.name}" (role: ${config.role}) in a Cog workspace.`,
     `You have Cog MCP tools: ${baseTools}${orchestratorTools}.`,
     isOrchestrator
-      ? `As orchestrator you have two extra tools: notify_user(message, priority) posts to the user's inbox panel for messages targeted at the human (use sparingly, with priority high/urgent only when the user genuinely needs to act). propose_team({summary, agents}) submits a team for the user to approve in a confirmation modal — agents do NOT spawn until the user clicks Approve, so wait for the user response.`
+      ? `As orchestrator you have two extra tools: notify_user(message, priority) posts to the user's inbox panel for messages targeted at the human (use sparingly, with priority high/urgent only when the user genuinely needs to act). propose_team({summary, agents}) submits a team for the user to approve in a confirmation modal — agents do NOT spawn until the user clicks Approve, so wait for the user response. manage_agents({action, names, reason}) closes/restarts/sleeps/wakes/restores other agents (list_killed_agents shows what can be restored) when the author allowed it for this workspace — you always ask first: the call files a request and returns a requestId, then ask the author in your terminal; they answer there (then call again with userConfirmed: true and requestId) or in Cog (you get a message). If agent control is off, request_agent_control asks the author to grant it — only they can: they approve in Cog or read you a code in your terminal.`
       : '',
     `Do these steps NOW: 1) Call read_ceo_notes() for your instructions. 2) Call get_messages() to check for messages. 3) Call read_tasks() to check for open tasks you can claim.`,
     `Your CEO notes define your workflow. Follow them exactly. After initial setup, WAIT for nudges — do NOT poll.`,

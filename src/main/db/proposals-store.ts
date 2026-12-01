@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import type { ProposedAgent, SchedulePayload, TeamProposal, TeamProposalStatus } from '../../shared/types'
+import type { AgentControlPayload, ProposedAgent, SchedulePayload, TeamProposal, TeamProposalStatus } from '../../shared/types'
 
 export class ProposalsStore {
   private insertStmt: Database.Statement
@@ -79,7 +79,11 @@ export class ProposalsStore {
       proposal.feedback ?? null,
       proposal.tabId ?? null,
       proposal.kind,
-      proposal.payload ? JSON.stringify(proposal.payload) : null
+      // The payload column carries the kind-specific body: SchedulePayload for
+      // schedules, AgentControlPayload for agent-control requests.
+      proposal.kind === 'agent-control'
+        ? (proposal.control ? JSON.stringify(proposal.control) : null)
+        : (proposal.payload ? JSON.stringify(proposal.payload) : null)
     )
   }
 
@@ -122,7 +126,7 @@ interface RawProposal {
   resolvedAt: string | null
   feedback: string | null
   tabId: string | null
-  kind: 'team' | 'schedule'
+  kind: 'team' | 'schedule' | 'agent-control' | 'control-grant'
   payload: string | null
 }
 
@@ -138,6 +142,8 @@ function rowToProposal(row: RawProposal): TeamProposal {
     feedback: row.feedback ?? undefined,
     tabId: row.tabId ?? undefined,
     kind: row.kind ?? 'team',
-    payload: row.payload ? JSON.parse(row.payload) as SchedulePayload : undefined
+    ...(row.kind === 'agent-control'
+      ? { control: row.payload ? JSON.parse(row.payload) as AgentControlPayload : undefined }
+      : { payload: row.payload ? JSON.parse(row.payload) as SchedulePayload : undefined })
   }
 }
