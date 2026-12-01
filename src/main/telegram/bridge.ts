@@ -35,7 +35,7 @@ export interface ProposalView {
   id: string
   proposedBy: string
   summary: string
-  kind: 'team' | 'schedule'
+  kind: 'team' | 'schedule' | 'agent-control' | 'control-grant'
   status: 'pending' | 'approved' | 'rejected' | 'expired'
   agents: { name: string; role: string; cli: string; model?: string; notes?: string }[]
 }

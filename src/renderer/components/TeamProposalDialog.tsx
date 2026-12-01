@@ -5,6 +5,8 @@ import { Button, Checkbox, Dialog, FieldError, Icon, Input, Row, Textarea } from
 
 interface Props {
   proposal: TeamProposal
+  /** For a control-grant request: the code the author may read in the terminal. */
+  grantCode?: string
   activeTabId: string
   onClose: () => void
   onApproved: (spawned: Array<{ agentId: string; name: string; gridIndex: number }>) => void
@@ -26,7 +28,7 @@ const MODEL_WARNINGS: Record<string, string> = {
   'kimi-k2.5': 'Lowercase rejected by kimi-cli. Use "Kimi-k2.5" (capital K) or "Kimi-k2.6".',
 }
 
-export function TeamProposalDialog({ proposal, activeTabId, onClose, onApproved }: Props): React.ReactElement {
+export function TeamProposalDialog({ proposal, grantCode, activeTabId, onClose, onApproved }: Props): React.ReactElement {
   // Keep a deep-cloneable local mirror of the proposed agents so user edits
   // don't mutate the prop. We index by position because the user may edit
   // names. `checked` is also indexed by position.
@@ -112,6 +114,64 @@ export function TeamProposalDialog({ proposal, activeTabId, onClose, onApproved 
 
   // The old backdrop closed only when no spawn/reject was in flight; the header x follows the same rule.
   const closeIfIdle = () => { if (!submitting) onClose() }
+
+  // Agent-control requests and schedules carry nothing to edit: a plain
+  // approve / reject. The orchestrator also asked in its terminal; answering
+  // there settles this popup too (it auto-closes on PROPOSAL_RESOLVED).
+  if (proposal.kind !== 'team') {
+    const approveRequest = async () => {
+      setSubmitting(true)
+      setError(null)
+      const result = await window.electronAPI.proposalsApprove(proposal.id, [], activeTabId)
+      setSubmitting(false)
+      if (!result.success) { setError(result.error || 'Request failed'); return }
+      onClose()
+    }
+    const isControl = proposal.kind === 'agent-control'
+    const isGrant = proposal.kind === 'control-grant'
+    return (
+      <Dialog
+        title={<>{isGrant ? 'Permission request' : isControl ? 'Request' : 'Schedule proposal'} from {proposal.proposedBy}</>}
+        icon={isGrant ? 'lock' : isControl ? 'wrench' : 'calendar-clock'}
+        size="sm"
+        className="cog-proposal"
+        onClose={closeIfIdle}
+        closeOnBackdrop
+        footerStart={
+          <>
+            <Button variant="ghost" className="cog-tone-danger" onClick={handleReject} disabled={submitting}>Reject</Button>
+            <Input
+              type="text"
+              value={feedback}
+              onChange={e => setFeedback(e.target.value)}
+              placeholder="Optional reason if rejecting..."
+              className="cog-proposal__feedback"
+              disabled={submitting}
+            />
+          </>
+        }
+        footer={
+          <>
+            <Button variant="ghost" onClick={onClose} disabled={submitting}>Later</Button>
+            <Button onClick={approveRequest} disabled={submitting}>{submitting ? 'Working…' : isGrant ? 'Grant' : 'Approve'}</Button>
+          </>
+        }
+      >
+        <div className="cog-proposal__summary">{proposal.summary}</div>
+        {isControl && (
+          <div className="cog-proposal__hint">You can also answer {proposal.proposedBy} directly in its terminal.</div>
+        )}
+        {isGrant && (
+          <div className="cog-proposal__hint">
+            {grantCode
+              ? <>Or grant it in the terminal: tell {proposal.proposedBy} the code <strong className="cog-mono">{grantCode}</strong>. Only you can see this code; it expires in 10 minutes.</>
+              : <>You can also grant it in the terminal with the code from the notification.</>}
+          </div>
+        )}
+        {error && <FieldError>{error}</FieldError>}
+      </Dialog>
+    )
+  }
 
   return (
     <Dialog

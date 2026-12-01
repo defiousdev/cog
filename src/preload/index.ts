@@ -187,6 +187,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on(IPC.AUTONOMY_CHANGED, handler)
     return () => ipcRenderer.removeListener(IPC.AUTONOMY_CHANGED, handler)
   },
+  // Orchestrator agent control (per workspace)
+  getAgentControl: () => ipcRenderer.invoke(IPC.AGENT_CONTROL_GET),
+  setAgentControl: (enabled: boolean) => ipcRenderer.invoke(IPC.AGENT_CONTROL_SET, enabled),
+  onAgentControlGrantCode: (callback: (e: { proposalId: string | null; code: string | null; enabled?: boolean }) => void) => {
+    const handler = (_e: unknown, p: { proposalId: string | null; code: string | null; enabled?: boolean }) => callback(p)
+    ipcRenderer.on(IPC.AGENT_CONTROL_GRANT_CODE, handler)
+    return () => ipcRenderer.removeListener(IPC.AGENT_CONTROL_GRANT_CODE, handler)
+  },
+  // Per-workspace canvas layout (JSON file). Load is sync so the stores can
+  // hydrate before the first render; saves are fire-and-forget.
+  loadLayoutSync: (tabId: string) => ipcRenderer.sendSync(IPC.LAYOUT_LOAD_SYNC, tabId),
+  saveLayout: (tabId: string, layout: unknown) => ipcRenderer.send(IPC.LAYOUT_SAVE, tabId, layout),
   // Stream Deck status + reconnect
   getStreamDeckStatus: () => ipcRenderer.invoke(IPC.STREAMDECK_STATUS),
   reconnectStreamDeck: () => ipcRenderer.invoke(IPC.STREAMDECK_RECONNECT),

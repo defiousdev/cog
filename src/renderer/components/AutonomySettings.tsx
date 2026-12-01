@@ -24,6 +24,20 @@ export function AutonomySettings({ projectName }: Props) {
   const [durationHours, setDurationHours] = useState(6)
   const [now, setNow] = useState(() => Date.now())
   const tick = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [controlEnabled, setControlEnabled] = useState(false)
+  const [controlLoaded, setControlLoaded] = useState(false)
+
+  useEffect(() => {
+    if (!projectName) return
+    setControlLoaded(false)
+    window.electronAPI.getAgentControl().then(c => { setControlEnabled(c.enabled); setControlLoaded(true) })
+  }, [projectName])
+
+  const toggleControl = async () => {
+    if (!controlLoaded) return
+    const c = await window.electronAPI.setAgentControl(!controlEnabled)
+    setControlEnabled(c.enabled)
+  }
 
   useEffect(() => {
     if (!projectName) return
@@ -92,6 +106,18 @@ export function AutonomySettings({ projectName }: Props) {
 
           <p className="cog-autonomy__note">
             While active, agents self-schedule prompts, spawn agents/teams, and close idle agents <strong>without approval</strong>. Every spawn/close posts to your inbox as urgent.
+          </p>
+        </div>
+      )}
+      {projectName && (
+        <div className="cog-autonomy__card">
+          <div className="cog-autonomy__head">
+            <Checkbox checked={controlEnabled} disabled={!controlLoaded} onChange={toggleControl}>
+              Let the orchestrator manage agents
+            </Checkbox>
+          </div>
+          <p className="cog-autonomy__note">
+            The orchestrator may close, restart, sleep, wake and restore agents in this workspace, and Cog stops its stale-task auto-ping to the orchestrator. It <strong>always asks you first</strong>: you get pinged, and you can answer in the popup, inbox or Telegram — or straight in its terminal.
           </p>
         </div>
       )}

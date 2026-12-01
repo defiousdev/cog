@@ -5,6 +5,36 @@ export interface ProjectAutonomy {
   sessionExpiresAt: number | null
 }
 
+/**
+ * Per-workspace permission set by the author: may the orchestrator act on other
+ * agents (close / restart / sleep / wake) through manage_agents? Off by default.
+ * Even when on, the orchestrator still asks first — the author answers either
+ * in the approval surfaces (modal / inbox / Telegram) or in its terminal.
+ */
+export interface ProjectAgentControl {
+  enabled: boolean
+}
+
+export type AgentControlAction = 'close' | 'restart' | 'sleep' | 'wake' | 'restore'
+
+export interface AgentControlPayload {
+  action: AgentControlAction
+  targets: Array<{ id: string; name: string }>
+  reason?: string
+}
+
+/**
+ * Persisted canvas arrangement of one workspace, written as JSON to
+ * <project>/.cog/layout.json (or userData/layouts/<tabId>.json when unbound).
+ * Window keys are tab-independent: `panel:<type>`, `agent:<id>`, `name:<agent name>`.
+ */
+export interface WorkspaceLayout {
+  version: 1
+  windows: Record<string, { x: number; y: number; width: number; height: number }>
+  viewport: { zoom: number; panX: number; panY: number } | null
+  mosaic: { mode: 'canvas' | 'mosaic'; tree: unknown; maximizedId: string | null } | null
+}
+
 export interface BoardAppearance {
   bgColor: string
   showGrid: boolean
@@ -227,6 +257,11 @@ export const IPC = {
   AUTONOMY_START: 'autonomy:start',
   AUTONOMY_END: 'autonomy:end',
   AUTONOMY_CHANGED: 'autonomy:changed',
+  AGENT_CONTROL_GET: 'agent-control:get',
+  AGENT_CONTROL_SET: 'agent-control:set',
+  AGENT_CONTROL_GRANT_CODE: 'agent-control:grant-code',
+  LAYOUT_LOAD_SYNC: 'layout:load-sync',
+  LAYOUT_SAVE: 'layout:save',
   AGENT_CLEAR_CONTEXT: 'agent:clear-context',
   USAGE_GET_METRICS: 'usage:get-metrics',
   USAGE_REFRESH_LIMITS: 'usage:refresh-limits',
@@ -536,8 +571,9 @@ export interface TeamProposal {
   resolvedAt?: string
   feedback?: string        // user's optional reason on reject
   tabId?: string           // workspace tab the team should land in
-  kind: 'team' | 'schedule'
+  kind: 'team' | 'schedule' | 'agent-control' | 'control-grant'
   payload?: SchedulePayload   // present when kind === 'schedule'
+  control?: AgentControlPayload // present when kind === 'agent-control'
 }
 
 export interface RecentProject {

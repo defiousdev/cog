@@ -756,6 +756,64 @@ server.tool(
 )
 
 server.tool(
+  'manage_agents',
+  'ORCHESTRATOR ONLY, and only if the author enabled agent control for this workspace. Close, restart, sleep, wake or restore other agents (to SPAWN new ones, use propose_team). You ALWAYS ask the author first: the first call files a pending request (they get pinged; it shows in the Cog popup / inbox / Telegram) and returns a requestId — then ask the author yourself in your terminal. The author answers either way: if they approve in Cog it runs and you get a message; if they say yes in your terminal, call this again with the same action/targets plus userConfirmed: true and that requestId. Never set userConfirmed unless the author explicitly said yes. During an armed autonomous session it runs immediately. You cannot target yourself.',
+  {
+    action: z.enum(['close', 'restart', 'sleep', 'wake', 'restore']).describe('close = kill the agent and remove its terminal; restart = sleep + wake (resumes its CLI session); sleep = hibernate (frees the process, keeps the session); wake = resume a sleeping agent; restore = bring back a killed/closed agent from the killed list, resuming its session when it had one.'),
+    names: z.array(z.string()).min(1).describe('Agent names (or ids) in this workspace. Use get_agents for live/sleeping agents, list_killed_agents for restore.'),
+    reason: z.string().optional().describe('Short reason shown to the author.'),
+    userConfirmed: z.boolean().optional().describe('true ONLY when the author explicitly approved this exact request in your terminal. Requires requestId.'),
+    requestId: z.string().optional().describe('The requestId returned by the first call, when confirming a terminal answer.')
+  },
+  async ({ action, names, reason, userConfirmed, requestId }) => {
+    if (userConfirmed && !requestId) {
+      return toolError('userConfirmed needs the requestId from your first manage_agents call — ask first, then confirm.')
+    }
+    try {
+      const result = await hubFetch('/agents/control', {
+        method: 'POST',
+        body: JSON.stringify({ requestedBy: AGENT_NAME, action, targets: names, reason, userConfirmed, requestId })
+      })
+      return toolResult(result)
+    } catch (err: any) {
+      return toolError(`manage_agents failed: ${err.message}`)
+    }
+  }
+)
+
+server.tool(
+  'request_agent_control',
+  'ORCHESTRATOR ONLY. Ask the author to GRANT you agent control (manage_agents) in this workspace — only they can. First call (no code) files the request and pings them; Cog shows THEM a 6-digit code you cannot see. Then ask them in your terminal. If they agree there, they read you the code: call again with code. If they approve in Cog, you get a message. Never guess or invent a code.',
+  {
+    reason: z.string().optional().describe('Why you need it, shown to the author.'),
+    code: z.string().optional().describe('The 6-digit code the author read to you in the terminal. Omit on the first call.')
+  },
+  async ({ reason, code }) => {
+    try {
+      return toolResult(await hubFetch('/agents/control/permission', {
+        method: 'POST',
+        body: JSON.stringify({ requestedBy: AGENT_NAME, reason, code })
+      }))
+    } catch (err: any) {
+      return toolError(`request_agent_control failed: ${err.message}`)
+    }
+  }
+)
+
+server.tool(
+  'list_killed_agents',
+  'ORCHESTRATOR ONLY, needs agent control enabled by the author. Lists the killed/closed agents (newest first) that manage_agents({action: "restore"}) can bring back. resumable=true means the CLI session resumes where it left off.',
+  {},
+  async () => {
+    try {
+      return toolResult(await hubFetch(`/agents/killed?requestedBy=${encodeURIComponent(AGENT_NAME)}`))
+    } catch (err: any) {
+      return toolError(`list_killed_agents failed: ${err.message}`)
+    }
+  }
+)
+
+server.tool(
   'schedule_prompt',
   'Schedule a recurring prompt to be injected into an agent in this workspace (yourself or another agent). Use for self-directed check-ins or to drive a worker (e.g. "post a sitrep every 40 minutes for 6 hours"). If the project has Scheduling autonomy enabled, the schedule starts immediately; otherwise it is PROPOSED for the user to approve in their inbox. Minimum interval is 5 minutes; duration_hours is required (no infinite schedules).',
   {
